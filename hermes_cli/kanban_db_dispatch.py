@@ -730,6 +730,38 @@ _PROTOCOL_VIOLATION_ERROR = (
     "matter what it did."
 )
 
+# Patterns that conclusively indicate a 429 / quota-wall exit, even when the
+# worker subprocess exited rc=0 (the ``openai-codex`` path doesn't propagate
+# the rate-limit exit code).  The list is intentionally narrow — each pattern
+# appears in the structured 429 error output that the provider emits.
+_RATE_LIMIT_LOG_PATTERNS: tuple[str, ...] = (
+    "usage_limit_reached",
+    "resets_at",
+    "HTTP 429",
+    "Rate limited after 3 retries",
+)
+
+
+def _log_tail_has_rate_limit_evidence(log_path: Path, max_bytes: int = 8192) -> bool:
+    """Scan the *tail* of *log_path* for 429 / quota-wall evidence.
+
+    Returns ``True`` when the log conclusively shows the worker hit a rate
+    limit.  Returns ``False`` on missing file, read errors, or no match.
+
+    Only the last *max_bytes* are examined to avoid dragging large logs into
+    memory during the hot dispatch tick.
+    """
+    try:
+        size = log_path.stat().st_size
+        with open(log_path, "rb") as fh:
+            if size > max_bytes:
+                fh.seek(-max_bytes, 2)
+            tail = fh.read()
+        text = tail.decode("utf-8", errors="replace")
+        return any(pat in text for pat in _RATE_LIMIT_LOG_PATTERNS)
+    except (OSError, ValueError):
+        return False
+
 
 @dataclass
 class _DeadWorker:
@@ -750,10 +782,39 @@ class _DeadWorker:
         return "rate_limited" if self.rate_limited else "crashed"
 
 
-def _classify_dead_worker(pid: int, claimer: Optional[str]) -> _DeadWorker:
-    """Map a dead worker's reaped exit status to its reclaim bookkeeping."""
+def _classify_dead_worker(
+    pid: int,
+    claimer: Optional[str],
+    *,
+    task_id: Optional[str] = None,
+    board: Optional[str] = None,
+) -> _DeadWorker:
+    """Map a dead worker's reaped exit status to its reclaim bookkeeping.
+
+    When *task_id* is provided and the exit is ``clean_exit`` (rc=0), the
+    worker's log tail is scanned for 429 / quota-wall evidence.  If found
+    the exit is reclassified as ``rate_limited`` — this catches the
+    ``openai-codex`` path where the provider returns 429 but the subprocess
+    exits rc=0 without propagating the rate-limit exit code (#429-misclass).
+    """
     kind, code = _classify_worker_exit(pid)
     if kind == "clean_exit":
+        # Check worker log for 429 / quota-wall evidence before defaulting
+        # to protocol violation.  The log scan is bounded (tail only) and
+        # fails open to False so a missing/empty log never changes behaviour.
+        if task_id is not None:
+            log_dir = _kb.worker_logs_dir(board=board)
+            log_path = log_dir / f"{task_id}.log"
+            if _log_tail_has_rate_limit_evidence(log_path):
+                return _DeadWorker(
+                    "rate_limited", code,
+                    f"pid {pid} exited rc=0 but worker log shows quota-wall "
+                    f"(429) — classified as rate_limited, not protocol violation",
+                    "rate_limited",
+                    {"pid": pid, "claimer": claimer, "exit_code": code,
+                     "rate_limit_from_log": True},
+                    rate_limited=True,
+                )
         # rc=0 while still ``running``: usually the work succeeded and only the
         # paperwork was skipped; the corrective sentence reaches the retry
         # worker via ``build_worker_context``.
@@ -825,7 +886,10 @@ def _reclaim_dead_workers(conn: sqlite3.Connection) -> _CrashSweep:
                 continue
 
             pid = int(row["worker_pid"])
-            dead = _classify_dead_worker(pid, row["claim_lock"])
+            dead = _classify_dead_worker(
+                pid, row["claim_lock"],
+                task_id=row["id"], board=_kb.get_current_board(),
+            )
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(

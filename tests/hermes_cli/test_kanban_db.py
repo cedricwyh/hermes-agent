@@ -1655,4 +1655,261 @@ def test_bare_connect_does_not_close_on_context_exit(tmp_path):
         pass
     # Still usable after with-block exit (the leak).
     conn.execute("SELECT 1").fetchone()
+
+
+# ---------------------------------------------------------------------------
+# 429 log-based reclassification (#429-misclass)
+# ---------------------------------------------------------------------------
+
+
+class TestLogTailHasRateLimitEvidence:
+    """Unit tests for _log_tail_has_rate_limit_evidence."""
+
+    def test_returns_false_when_log_missing(self, tmp_path):
+        from hermes_cli.kanban_db_dispatch import _log_tail_has_rate_limit_evidence
+        assert _log_tail_has_rate_limit_evidence(tmp_path / "nonexistent.log") is False
+
+    def test_returns_false_when_log_empty(self, tmp_path):
+        from hermes_cli.kanban_db_dispatch import _log_tail_has_rate_limit_evidence
+        log = tmp_path / "empty.log"
+        log.write_text("")
+        assert _log_tail_has_rate_limit_evidence(log) is False
+
+    def test_returns_true_for_usage_limit_reached(self, tmp_path):
+        from hermes_cli.kanban_db_dispatch import _log_tail_has_rate_limit_evidence
+        log = tmp_path / "worker.log"
+        log.write_text("some output\n{'type': 'usage_limit_reached', 'resets_at': 1234}\n")
+        assert _log_tail_has_rate_limit_evidence(log) is True
+
+    def test_returns_true_for_http_429(self, tmp_path):
+        from hermes_cli.kanban_db_dispatch import _log_tail_has_rate_limit_evidence
+        log = tmp_path / "worker.log"
+        log.write_text("⚠️  API call failed (attempt 3/3): RateLimitError [HTTP 429]\n")
+        assert _log_tail_has_rate_limit_evidence(log) is True
+
+    def test_returns_true_for_rate_limited_after_retries(self, tmp_path):
+        from hermes_cli.kanban_db_dispatch import _log_tail_has_rate_limit_evidence
+        log = tmp_path / "worker.log"
+        log.write_text("❌ Rate limited after 3 retries — HTTP 429: The usage limit has been reached\n")
+        assert _log_tail_has_rate_limit_evidence(log) is True
+
+    def test_returns_false_for_no_rate_limit_content(self, tmp_path):
+        from hermes_cli.kanban_db_dispatch import _log_tail_has_rate_limit_evidence
+        log = tmp_path / "worker.log"
+        log.write_text("Hello world\nTask completed successfully\n")
+        assert _log_tail_has_rate_limit_evidence(log) is False
+
+    def test_reads_only_tail_of_large_log(self, tmp_path):
+        from hermes_cli.kanban_db_dispatch import _log_tail_has_rate_limit_evidence
+        log = tmp_path / "worker.log"
+        # Write a log larger than max_bytes with rate limit evidence only in the head
+        log.write_text("HTTP 429\n" + "x" * 10000 + "\nnormal output\n")
+        assert _log_tail_has_rate_limit_evidence(log, max_bytes=512) is False
+
+    def test_finds_evidence_in_tail_of_large_log(self, tmp_path):
+        from hermes_cli.kanban_db_dispatch import _log_tail_has_rate_limit_evidence
+        log = tmp_path / "worker.log"
+        log.write_text("x" * 10000 + "\nusage_limit_reached\n")
+        assert _log_tail_has_rate_limit_evidence(log, max_bytes=512) is True
+
+
+def test_clean_exit_with_429_log_reclassified_as_rate_limited(
+    kanban_home, monkeypatch,
+):
+    """rc=0 + worker log containing 429 evidence → classified as rate_limited
+    (not protocol violation), does NOT count as failure."""
+    import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="429-log", assignee="a")
+
+        # Claim, set up a dead pid, and write a worker log with 429 evidence.
+        pid = 80001
+        kb.claim_task(conn, tid, claimer=f"{host}:w0")
+        conn.execute(
+            "UPDATE tasks SET worker_pid=?, consecutive_failures=? WHERE id=?",
+            (pid, 0, tid),
+        )
+        conn.commit()
+
+        # Write a fake worker log with 429 evidence.
+        log_dir = _kb.worker_logs_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"{tid}.log"
+        log_path.write_text(
+            "Starting work...\n"
+            "❌ Rate limited after 3 retries — HTTP 429: The usage limit has been reached\n"
+            "💀 Final error: HTTP 429: The usage limit has been reached\n"
+        )
+
+        _kbd._record_worker_exit(pid, _exited_status(0))
+
+        crashed = kbd.detect_crashed_workers(conn)
+        # Must NOT appear in crashed — reclassified as rate_limited.
+        assert tid not in crashed
+        rl = getattr(kbd.detect_crashed_workers, "_last_rate_limited", [])
+        assert tid in rl
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+        assert task.consecutive_failures == 0, (
+            "rate_limited must not count a failure"
+        )
+
+        # Verify the run outcome is rate_limited, not crashed.
+        outcomes = [
+            r["outcome"] for r in conn.execute(
+                "SELECT outcome FROM task_runs WHERE task_id=?", (tid,),
+            ).fetchall()
+        ]
+        assert "rate_limited" in outcomes
+        assert "crashed" not in outcomes
+
+
+def test_clean_exit_without_429_log_stays_protocol_violation(
+    kanban_home, monkeypatch,
+):
+    """rc=0 + worker log WITHOUT 429 evidence → still classified as protocol
+    violation and counted as a crash (prevents over-broad relaxation)."""
+    import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="clean-no429", assignee="a")
+
+        pid = 80002
+        kb.claim_task(conn, tid, claimer=f"{host}:w0")
+        conn.execute(
+            "UPDATE tasks SET worker_pid=?, consecutive_failures=? WHERE id=?",
+            (pid, 0, tid),
+        )
+        conn.commit()
+
+        # Write a worker log with NO 429 evidence.
+        log_dir = _kb.worker_logs_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"{tid}.log"
+        log_path.write_text("Hello world\nTask completed but didn't call kanban_complete\n")
+
+        _kbd._record_worker_exit(pid, _exited_status(0))
+
+        crashed = kbd.detect_crashed_workers(conn)
+        # Must appear in crashed — genuine protocol violation.
+        assert tid in crashed
+        rl = getattr(kbd.detect_crashed_workers, "_last_rate_limited", [])
+        assert tid not in rl, "must NOT be reclassified as rate_limited"
+
+        task = kb.get_task(conn, tid)
+        # Below-budget protocol violations requeue to ready without touching
+        # consecutive_failures (the streak budget is separate).
+        assert task.status == "ready"
+        assert task.consecutive_failures == 0
+
+
+def test_clean_exit_with_no_log_stays_protocol_violation(
+    kanban_home, monkeypatch,
+):
+    """rc=0 + NO worker log at all → still classified as protocol violation
+    (fail-open: missing log never changes behaviour)."""
+    import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="no-log", assignee="a")
+
+        pid = 80003
+        kb.claim_task(conn, tid, claimer=f"{host}:w0")
+        conn.execute(
+            "UPDATE tasks SET worker_pid=?, consecutive_failures=? WHERE id=?",
+            (pid, 0, tid),
+        )
+        conn.commit()
+
+        # Ensure no log file exists.
+        log_dir = _kb.worker_logs_dir()
+        log_path = log_dir / f"{tid}.log"
+        if log_path.exists():
+            log_path.unlink()
+
+        _kbd._record_worker_exit(pid, _exited_status(0))
+
+        crashed = kbd.detect_crashed_workers(conn)
+        assert tid in crashed
+        rl = getattr(kbd.detect_crashed_workers, "_last_rate_limited", [])
+        assert tid not in rl, "must NOT be reclassified as rate_limited"
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+        assert task.consecutive_failures == 0
+
+
+def test_429_log_repeated_hits_dont_trip_breaker(
+    kanban_home, monkeypatch,
+):
+    """Repeated rc=0 + 429 log → all classified as rate_limited, breaker never
+    trips (the original bug: 3 hits in ~3 min caused give_up)."""
+    import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="429-repeat", assignee="a")
+
+        for i in range(6):
+            pid = 80010 + i
+            kb.claim_task(conn, tid, claimer=f"{host}:w{i}")
+            conn.execute(
+                "UPDATE tasks SET worker_pid=?, consecutive_failures=? WHERE id=?",
+                (pid, 0, tid),
+            )
+            conn.commit()
+
+            # Write worker log with 429 evidence each time.
+            log_dir = _kb.worker_logs_dir()
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = log_dir / f"{tid}.log"
+            log_path.write_text(
+                f"run {i}\nHTTP 429\nusage_limit_reached\n"
+            )
+
+            _kbd._record_worker_exit(pid, _exited_status(0))
+
+            crashed = kbd.detect_crashed_workers(conn)
+            assert tid not in crashed, f"hit {i}: should not be a crash"
+            rl = getattr(kbd.detect_crashed_workers, "_last_rate_limited", [])
+            assert tid in rl, f"hit {i}: should be rate_limited"
+
+            task = kb.get_task(conn, tid)
+            assert task.status == "ready", f"hit {i}: should requeue ready"
+            assert task.consecutive_failures == 0, (
+                f"hit {i}: rate-limit must not count a failure"
+            )
+
+        # After 6 hits the task is still alive — no give_up.
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+
+        outcomes = [
+            r["outcome"] for r in conn.execute(
+                "SELECT outcome FROM task_runs WHERE task_id=?", (tid,),
+            ).fetchall()
+        ]
+        assert "rate_limited" in outcomes
+        assert "crashed" not in outcomes
     conn.close()  # explicit close to avoid leaking THIS test

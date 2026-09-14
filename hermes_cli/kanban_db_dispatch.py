@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import signal
@@ -530,13 +531,23 @@ def detect_stale_running(
 
     rows = conn.execute(
         "SELECT t.id, t.worker_pid, t.last_heartbeat_at, t.claim_lock, "
-        "       COALESCE(r.started_at, t.started_at) AS active_started_at "
+        "       r.metadata, COALESCE(r.started_at, t.started_at) AS active_started_at "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
         "WHERE t.status = 'running'"
     ).fetchall()
 
     for row in rows:
+        # A migration-created run has no trustworthy attempt start.  Its
+        # timestamp is deliberately only the migration instant, so it must
+        # not become evidence for killing a worker.  Heartbeat/crash handling
+        # and claim reconciliation remain responsible for these rows.
+        try:
+            run_metadata = json.loads(row["metadata"] or "{}")
+        except (TypeError, ValueError):
+            run_metadata = {}
+        if run_metadata.get("started_at_unknown") is True:
+            continue
         if row["active_started_at"] is None:
             continue
         elapsed = now - int(row["active_started_at"])

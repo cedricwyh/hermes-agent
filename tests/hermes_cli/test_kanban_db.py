@@ -204,6 +204,59 @@ def test_schedule_task_parks_time_delay_without_dispatching(kanban_home):
         assert any(e.kind == "scheduled" and e.payload == {"reason": "run next week"} for e in events)
 
 
+def test_legacy_backfill_does_not_turn_task_age_into_run_age(kanban_home):
+    """The old representation kills a worker based on tasks.started_at;
+    migration must mark the replacement run unknown and fail open."""
+    now = int(time.time())
+    old = now - 7 * 86400
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="legacy live worker", assignee="a")
+        conn.execute(
+            "UPDATE tasks SET status='running', current_run_id=NULL, claim_lock=?, "
+            "claim_expires=?, worker_pid=?, started_at=?, last_heartbeat_at=NULL WHERE id=?",
+            (f"{kb._host_prefix()}:legacy", now + 3600, 999999, old, tid),
+        )
+        # This is the pre-fix output: an old synthetic run makes stale
+        # detection reclaim the card and attempt termination.
+        conn.execute(
+            "INSERT INTO task_runs (task_id, profile, status, claim_lock, claim_expires, "
+            "worker_pid, started_at) VALUES (?, ?, 'running', ?, ?, ?, ?)",
+            (tid, "a", f"{kb._host_prefix()}:legacy", now + 3600, 999999, old),
+        )
+        assert kbd.detect_stale_running(conn, stale_timeout_seconds=3600, signal_fn=lambda *_: None) == [tid]
+
+        tid = kb.create_task(conn, title="legacy live worker after fix", assignee="a")
+        conn.execute(
+            "UPDATE tasks SET status='running', current_run_id=NULL, claim_lock=?, "
+            "claim_expires=?, worker_pid=?, started_at=?, last_heartbeat_at=NULL WHERE id=?",
+            (f"{kb._host_prefix()}:legacy", now + 3600, 999998, old, tid),
+        )
+        kbc._backfill_legacy_inflight_runs(conn)
+        run = conn.execute("SELECT started_at, metadata FROM task_runs WHERE task_id=?", (tid,)).fetchone()
+        assert run["started_at"] != old
+        assert '"started_at_unknown": true' in run["metadata"]
+        assert kbd.detect_stale_running(conn, stale_timeout_seconds=3600, signal_fn=lambda *_: None) == []
+
+
+def test_true_stale_run_is_reclaimed_with_heartbeat_evidence(kanban_home):
+    now = int(time.time())
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="stale", assignee="a")
+        kb.claim_task(conn, tid, claimer=f"{kb._host_prefix()}:worker")
+        conn.execute("UPDATE tasks SET worker_pid=?, last_heartbeat_at=? WHERE id=?", (999997, now - 7200, tid))
+        conn.execute("UPDATE task_runs SET started_at=? WHERE task_id=? AND ended_at IS NULL", (now - 7200, tid))
+        assert kbd.detect_stale_running(conn, stale_timeout_seconds=3600, signal_fn=lambda *_: None) == [tid]
+
+
+def test_rate_limited_outcome_remains_unchanged(kanban_home):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="quota", assignee="a")
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        conn.execute("UPDATE task_runs SET status='rate_limited', outcome='rate_limited', ended_at=? WHERE id=?", (int(time.time()), run_id))
+        assert conn.execute("SELECT outcome FROM task_runs WHERE id=?", (run_id,)).fetchone()[0] == "rate_limited"
+
+
 
 
 

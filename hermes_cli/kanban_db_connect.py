@@ -930,21 +930,27 @@ def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:
             "WHERE status = 'running' AND current_run_id IS NULL"
         ).fetchall()
         for row in inflight:
-            started = row["started_at"] or int(time.time())
+            # ``tasks.started_at`` is the lifetime start, not the start of the
+            # active attempt.  Legacy rows have no attempt timestamp at all;
+            # using it here makes a still-running worker look ancient to the
+            # stale detector.  Keep the required column populated with the
+            # migration instant and make the uncertainty explicit in metadata;
+            # stale detection fail-opens for this synthetic attempt.
+            started = int(time.time())
             cur = conn.execute(
                 """
                 INSERT INTO task_runs (
                     task_id, profile, status,
                     claim_lock, claim_expires, worker_pid,
                     max_runtime_seconds, last_heartbeat_at,
-                    started_at
-                ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?)
+                    started_at, metadata
+                ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row["id"], row["assignee"], row["claim_lock"],
                     row["claim_expires"], row["worker_pid"],
                     row["max_runtime_seconds"], row["last_heartbeat_at"],
-                    started,
+                    started, '{"started_at_unknown": true, "source": "legacy_backfill"}',
                 ),
             )
             # CAS: only install the pointer if nothing claimed the task

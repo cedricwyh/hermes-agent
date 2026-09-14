@@ -248,13 +248,33 @@ def test_true_stale_run_is_reclaimed_with_heartbeat_evidence(kanban_home):
         assert kbd.detect_stale_running(conn, stale_timeout_seconds=3600, signal_fn=lambda *_: None) == [tid]
 
 
-def test_rate_limited_outcome_remains_unchanged(kanban_home):
+def test_dead_pid_with_fresh_liveness_evidence_is_deferred(kanban_home, monkeypatch):
+    """A false process probe must not reclaim a worker with fresh evidence.
+
+    Before the crash-path fix, the dead-PID branch immediately ended this run
+    as crashed and cleared its claim; this reproduces the P0 failure shape.
+    """
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
     with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="quota", assignee="a")
-        kb.claim_task(conn, tid)
-        run_id = kb.get_task(conn, tid).current_run_id
-        conn.execute("UPDATE task_runs SET status='rate_limited', outcome='rate_limited', ended_at=? WHERE id=?", (int(time.time()), run_id))
-        assert conn.execute("SELECT outcome FROM task_runs WHERE id=?", (run_id,)).fetchone()[0] == "rate_limited"
+        tid = kb.create_task(conn, title="live evidence", assignee="a")
+        kb.claim_task(conn, tid, claimer=f"{kb._host_prefix()}:worker")
+        now = int(time.time())
+        conn.execute(
+            "UPDATE tasks SET worker_pid=?, started_at=?, last_heartbeat_at=? WHERE id=?",
+            (999991, now - 7200, now - 1, tid),
+        )
+        conn.execute("UPDATE task_runs SET started_at=? WHERE task_id=? AND ended_at IS NULL", (now - 7200, tid))
+        log_path = kb.worker_logs_dir() / f"{tid}.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("worker still making progress\n")
+        conn.commit()
+
+        assert kbd.detect_crashed_workers(conn) == []
+        task = kb.get_task(conn, tid)
+        assert task.status == "running"
+        assert task.worker_pid == 999991
+        assert any(e.kind == "reclaim_deferred" for e in kb.list_events(conn, tid))
 
 
 

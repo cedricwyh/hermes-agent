@@ -352,6 +352,8 @@ def _defer_reclaim_for_live_worker(
     termination: dict,
     *,
     reason: str,
+    evidence: Optional[dict] = None,
+    allow_nested: bool = False,
 ) -> None:
     """Hold a claim whose worker survived termination instead of releasing it.
 
@@ -361,7 +363,7 @@ def _defer_reclaim_for_live_worker(
     throttled worker finally die.
     """
     grace = now + _kb.RECLAIM_DEFER_GRACE_SECONDS
-    with _kb.write_txn(conn):
+    with _kb.write_txn(conn, allow_nested=allow_nested):
         cur = conn.execute(
             "UPDATE tasks SET claim_expires = ? "
             "WHERE id = ? AND status = 'running' AND claim_lock IS ?",
@@ -373,6 +375,8 @@ def _defer_reclaim_for_live_worker(
         if run_id is not None:
             conn.execute("UPDATE task_runs SET claim_expires = ? WHERE id = ?", (grace, run_id))
         payload = {"reason": reason, "claim_lock": claim_lock, "claim_expires_now": grace}
+        if evidence:
+            payload["liveness_evidence"] = evidence
         payload.update(termination)
         _kb._append_event(conn, task_id, "reclaim_deferred", payload, run_id=run_id)
 
@@ -505,6 +509,10 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
 # A running task with no heartbeat for this long is inactive regardless of
 # ``dispatch_stale_timeout_seconds`` (spec: ">4h started + no commits in 1h").
 _STALE_HEARTBEAT_GAP_SECONDS = 3600
+
+# A dead-PID result is not enough to reclaim a worker when another liveness
+# signal was written recently. Old heartbeats/logs remain non-evidence.
+_CRASH_EVIDENCE_MAX_AGE_SECONDS = 3600
 
 
 def detect_stale_running(
@@ -875,13 +883,14 @@ class _CrashSweep:
 
 
 def _reclaim_dead_workers(conn: sqlite3.Connection) -> _CrashSweep:
-    """Release every host-local ``running`` task whose worker PID is dead."""
+    """Release host-local workers only after the dead-PID result is corroborated."""
     sweep = _CrashSweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, claim_lock, started_at, assignee "
-            "FROM tasks "
-            "WHERE status = 'running' AND worker_pid IS NOT NULL"
+            "SELECT t.id, t.worker_pid, t.claim_lock, t.started_at, "
+            "       t.last_heartbeat_at, r.started_at AS run_started_at, t.assignee "
+            "FROM tasks t LEFT JOIN task_runs r ON r.id = t.current_run_id "
+            "WHERE t.status = 'running' AND t.worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
         for row in rows:
@@ -890,10 +899,48 @@ def _reclaim_dead_workers(conn: sqlite3.Connection) -> _CrashSweep:
                 continue
             # Launch-window grace so a freshly-spawned worker isn't reclaimed
             # before its PID is visible on /proc.
-            started_at = _kb._row_get(row, "started_at")
+            started_at = _kb._row_get(row, "run_started_at") or _kb._row_get(row, "started_at")
             if started_at is not None and time.time() - started_at < _kb._resolve_crash_grace_seconds():
                 continue
-            if _kb._pid_alive(row["worker_pid"]):
+            probe_uncertain = False
+            try:
+                pid_alive = _kb._pid_alive(row["worker_pid"])
+            except Exception:
+                pid_alive = False
+                probe_uncertain = True
+            if pid_alive:
+                continue
+
+            now = int(time.time())
+            evidence = {}
+            heartbeat = _kb._row_get(row, "last_heartbeat_at")
+            if (heartbeat is not None
+                    and (started_at is None or int(heartbeat) >= int(started_at))
+                    and 0 <= now - int(heartbeat) <= _CRASH_EVIDENCE_MAX_AGE_SECONDS):
+                evidence["heartbeat_age_seconds"] = max(0, now - int(heartbeat))
+            log_path = _kb.worker_logs_dir(board=_kb.get_current_board()) / f"{row['id']}.log"
+            try:
+                log_stat = log_path.stat()
+                log_age = time.time() - log_stat.st_mtime
+                if (0 <= log_age <= _CRASH_EVIDENCE_MAX_AGE_SECONDS
+                        and (started_at is None or log_stat.st_mtime >= started_at)):
+                    evidence["worker_log_age_seconds"] = int(log_age)
+            except (OSError, ValueError):
+                pass
+            if probe_uncertain:
+                evidence["process_probe"] = "uncertain"
+            exit_kind, _exit_code = _classify_worker_exit(int(row["worker_pid"]))
+            # A reaped child has authoritative exit evidence; preserve the
+            # existing crash/rate-limit classifier for that path. Fresh
+            # heartbeat/file evidence protects only an otherwise unknown
+            # (or uncertain) process probe.
+            if evidence and (probe_uncertain or exit_kind == "unknown"):
+                _defer_reclaim_for_live_worker(
+                    conn, row["id"], lock, now,
+                    {"termination_attempted": False, "host_local": True, "terminated": False},
+                    reason="dead_pid_liveness_evidence", evidence=evidence,
+                    allow_nested=True,
+                )
                 continue
 
             pid = int(row["worker_pid"])
